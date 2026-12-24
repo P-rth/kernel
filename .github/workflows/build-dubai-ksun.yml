@@ -12,14 +12,54 @@ on:
         required: false
         default: "r596125"
 
+env:
+  KERNEL_REPO: https://github.com/PixelOS-17/android_kernel_motorola_sm7325.git
+  KERNEL_BRANCH: seventeen-6.18-dubai-fixes
+  KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
+  KSUN_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh
+  AK3_REPO: https://github.com/osm0sis/AnyKernel3.git
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${{ inputs.clang_rev }}.tar.gz
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Maximize disk space
+      - name: Preflight checks (fail fast)
+        run: |
+          set -euo pipefail
+          echo "[1/5] Checking kernel repo & branch ($KERNEL_BRANCH)..."
+          git ls-remote --exit-code --heads "$KERNEL_REPO" "$KERNEL_BRANCH"
+
+          echo "[2/5] Checking Clang archive URL (${{ inputs.clang_rev }})..."
+          curl -fsIL "$CLANG_URL" | head -n 1
+
+          echo "[3/5] Checking KernelSU-Next setup.sh..."
+          curl -fsIL "$KSUN_SETUP_URL" | head -n 1
+
+          echo "[4/5] Checking KernelSU-Next ref (${{ inputs.ksun_ref }})..."
+          git ls-remote --exit-code "$KSUN_REPO" \
+            "refs/tags/${{ inputs.ksun_ref }}" \
+            "refs/heads/${{ inputs.ksun_ref }}"
+
+          echo "[5/5] Checking AnyKernel3 repo..."
+          git ls-remote --exit-code "$AK3_REPO" HEAD
+
+          echo "All preflight checks passed."
+
+      - name: Maximize disk space & ensure swap (if RAM < 12 GB)
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          TOTAL_MEM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
+          echo "Detected RAM: ${TOTAL_MEM_GB} GB"
+          if [ "$TOTAL_MEM_GB" -lt 12 ]; then
+            echo "Enabling 8 GB swapfile for link step..."
+            sudo fallocate -l 8G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
           df -h
+          free -h
 
       - name: Install build dependencies
         run: |
@@ -28,22 +68,20 @@ jobs:
             bc bison build-essential ccache cpio curl flex git kmod \
             libelf-dev libncurses-dev libssl-dev lz4 python3 rsync xz-utils zip zstd
 
-      - name: Clone kernel source (seventeen-6.18-dubai-fixes)
-        run: |
-          git clone --depth=1 -b seventeen-6.18-dubai-fixes \
-            https://github.com/PixelOS-17/android_kernel_motorola_sm7325.git kernel
-
       - name: Download AOSP Clang
         run: |
           mkdir -p clang
-          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${{ inputs.clang_rev }}.tar.gz" \
-            | tar -xz -C clang
+          curl -fL "$CLANG_URL" | tar -xz -C clang
+          ./clang/bin/clang --version
+
+      - name: Clone kernel source (seventeen-6.18-dubai-fixes)
+        run: |
+          git clone --depth=1 -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
 
       - name: Integrate KernelSU Next
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
-            | bash -s "${{ inputs.ksun_ref }}"
+          curl -LSs "$KSUN_SETUP_URL" | bash -s "${{ inputs.ksun_ref }}"
 
       - name: Configure and compile (Image + dtbs)
         env:
@@ -66,7 +104,7 @@ jobs:
 
       - name: Package AnyKernel3 ZIP for dubai
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          git clone --depth=1 "$AK3_REPO" AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md
           cp kernel/anykernel/anykernel.sh AnyKernel3/anykernel.sh
           sed -i 's/device.name1=tundra/device.name1=dubai/' AnyKernel3/anykernel.sh
