@@ -36,7 +36,7 @@ jobs:
       - name: Download AOSP Clang
         run: |
           mkdir -p clang
-          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${{ inputs.clang_rev }}.tar.gz" \
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${{ inputs.clang_rev }}.tar.gz" \
             | tar -xz -C clang
 
       - name: Integrate KernelSU Next
