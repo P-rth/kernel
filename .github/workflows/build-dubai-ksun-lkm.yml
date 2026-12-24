@@ -134,11 +134,17 @@ jobs:
             exit 1
           fi
 
-          # In Linux 6.18, genheaders lives in security/selinux/ and generates flask.h + av_permissions.h
-          echo "Generating SELinux headers (security/selinux/flask.h)..."
-          $M security/selinux/flask.h
-          test -f out/security/selinux/flask.h
-          test -f out/security/selinux/av_permissions.h
+          # Compile and run security/selinux/genheaders.c directly to produce flask.h + av_permissions.h
+          echo "Generating SELinux headers (flask.h + av_permissions.h)..."
+          mkdir -p out/security/selinux
+          gcc -Ikernel/security/selinux/include \
+            -o out/security/selinux/genheaders \
+            kernel/security/selinux/genheaders.c
+          out/security/selinux/genheaders \
+            out/security/selinux/flask.h \
+            out/security/selinux/av_permissions.h
+          test -s out/security/selinux/flask.h
+          test -s out/security/selinux/av_permissions.h
 
       - name: Compile kernelsu.ko LKM
         env:
