@@ -1,0 +1,158 @@
+name: Build dubai 6.18 KernelSU-Next LKM (kernelsu.ko)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Kernel branch in PixelOS-17/android_kernel_motorola_sm7325"
+        required: false
+        default: "seventeen-6.18-dubai-fixes"
+      ksun_ref:
+        description: "KernelSU-Next tag or branch"
+        required: false
+        default: "v3.4.2"
+      clang_rev:
+        description: "AOSP Clang revision (matches dubai-stock.config)"
+        required: false
+        default: "r596125"
+      config_path:
+        description: "Path to exact live kernel config in this repo"
+        required: false
+        default: "dubai-stock.config"
+
+env:
+  KERNEL_REPO: https://github.com/PixelOS-17/android_kernel_motorola_sm7325.git
+  KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${{ inputs.clang_rev }}.tar.gz
+
+jobs:
+  build-lkm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Preflight checks (fail fast)
+        run: |
+          set -euo pipefail
+          echo "[1/4] Checking stock config file (${{ inputs.config_path }})..."
+          test -f "${{ inputs.config_path }}" || {
+            echo "ERROR: ${{ inputs.config_path }} not found in repo root!"
+            exit 1
+          }
+
+          echo "[2/4] Checking kernel repo & branch (${{ inputs.kernel_branch }})..."
+          git ls-remote --exit-code --heads "$KERNEL_REPO" "${{ inputs.kernel_branch }}"
+
+          echo "[3/4] Checking Clang archive URL (${{ inputs.clang_rev }})..."
+          curl -fsIL "$CLANG_URL" | head -n 1
+
+          echo "[4/4] Checking KernelSU-Next ref (${{ inputs.ksun_ref }})..."
+          git ls-remote --exit-code "$KSUN_REPO" \
+            "refs/tags/${{ inputs.ksun_ref }}" \
+            "refs/heads/${{ inputs.ksun_ref }}"
+
+          echo "All preflight checks passed."
+
+      - name: Maximize disk space & ensure swap (if RAM < 12 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          TOTAL_MEM_GB=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
+          echo "Detected RAM: ${TOTAL_MEM_GB} GB"
+          if [ "$TOTAL_MEM_GB" -lt 12 ]; then
+            sudo fallocate -l 8G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          df -h
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential cpio curl flex git kmod \
+            libelf-dev libncurses-dev libssl-dev lz4 pahole python3 rsync xz-utils zip zstd
+
+      - name: Download AOSP Clang (${{ inputs.clang_rev }})
+        run: |
+          mkdir -p clang
+          curl -fL "$CLANG_URL" | tar -xz -C clang
+          ./clang/bin/clang --version
+
+      - name: Clone kernel source (${{ inputs.kernel_branch }})
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" "$KERNEL_REPO" kernel
+          echo "Kernel HEAD: $(git -C kernel rev-parse --short=12 HEAD)"
+
+      - name: Clone KernelSU-Next (${{ inputs.ksun_ref }})
+        run: |
+          git clone -b "${{ inputs.ksun_ref }}" "$KSUN_REPO" KernelSU-Next
+          echo "KernelSU-Next HEAD: $(git -C KernelSU-Next rev-parse --short=12 HEAD)"
+
+      - name: Prepare kernel headers & config from dubai-stock.config
+        env:
+          KBUILD_BUILD_USER: github-actions
+          KBUILD_BUILD_HOST: dubai-builder
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          mkdir -p out
+          cp "${{ inputs.config_path }}" out/.config
+
+          M="make -C $PWD/kernel O=$PWD/out ARCH=arm64 LLVM=1 LLVM_IAS=1"
+          $M olddefconfig
+
+          echo "=== Key struct module / vermagic flags ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_MEM_ALLOC_PROFILING|CONFIG_CODE_TAGGING|CONFIG_KASAN|CONFIG_KASAN_HW_TAGS|CONFIG_CFI|CONFIG_LTO_CLANG_THIN|CONFIG_MODULE_SCMVERSION|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS|CONFIG_DEBUG_INFO_BTF_MODULES|CONFIG_MODULE_ALLOW_BTF_MISMATCH|CONFIG_KPROBES)=' out/.config || true
+
+          $M -j"$(nproc --all)" KCFLAGS="-w" prepare modules_prepare
+
+          echo "=== Generated kernelrelease ==="
+          cat out/include/config/kernel.release
+
+          # KernelSU-Next includes generated SELinux headers from objtree/security/selinux
+          if [ ! -f out/security/selinux/flask.h ] || [ ! -f out/security/selinux/av_permissions.h ]; then
+            echo "Generating SELinux headers..."
+            mkdir -p out/security/selinux
+            $M HOSTCC=clang scripts/selinux/genheaders/genheaders || true
+            if [ -x out/scripts/selinux/genheaders/genheaders ]; then
+              out/scripts/selinux/genheaders/genheaders \
+                out/security/selinux/flask.h \
+                out/security/selinux/av_permissions.h
+            fi
+          fi
+
+      - name: Compile kernelsu.ko LKM
+        env:
+          KBUILD_BUILD_USER: github-actions
+          KBUILD_BUILD_HOST: dubai-builder
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/clang/bin:$PATH"
+          KSU_DIR="$PWD/KernelSU-Next/kernel"
+
+          make -C "$PWD/kernel" O="$PWD/out" \
+            M="$KSU_DIR" MO="$KSU_DIR" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CONFIG_KSU=m \
+            KBUILD_MODPOST_WARN=1 \
+            -j"$(nproc --all)" \
+            KCFLAGS="-w" \
+            modules
+
+          test -f "$KSU_DIR/kernelsu.ko"
+          cp "$KSU_DIR/kernelsu.ko" "$PWD/kernelsu.ko"
+
+          echo "=== kernelsu.ko info ==="
+          ls -lh "$PWD/kernelsu.ko"
+          modinfo "$PWD/kernelsu.ko"
+          echo "=== .gnu.linkonce.this_module section ==="
+          readelf -SW "$PWD/kernelsu.ko" | grep -E 'Name|this_module'
+
+      - name: Upload kernelsu.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: dubai-6.18-ksun-${{ inputs.ksun_ref }}-lkm
+          path: kernelsu.ko
