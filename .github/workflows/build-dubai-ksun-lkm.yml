@@ -7,6 +7,10 @@ on:
         description: "Kernel branch in PixelOS-17/android_kernel_motorola_sm7325"
         required: false
         default: "seventeen-6.18-dubai-fixes"
+      expected_kernel_release:
+        description: "Expected uname -r / vermagic prefix"
+        required: false
+        default: "6.18.65-android17-11-torracat-ge6e834a5e516"
       ksun_ref:
         description: "KernelSU-Next tag or branch"
         required: false
@@ -35,22 +39,36 @@ jobs:
       - name: Preflight checks (fail fast)
         run: |
           set -euo pipefail
-          echo "[1/4] Checking stock config file (${{ inputs.config_path }})..."
+          echo "[1/5] Checking stock config file (${{ inputs.config_path }})..."
           test -f "${{ inputs.config_path }}" || {
             echo "ERROR: ${{ inputs.config_path }} not found in repo root!"
             exit 1
           }
+          grep -qx 'CONFIG_MODULES=y' "${{ inputs.config_path }}" || {
+            echo "ERROR: CONFIG_MODULES=y missing from ${{ inputs.config_path }}"
+            exit 1
+          }
+          grep -qx 'CONFIG_KPROBES=y' "${{ inputs.config_path }}" || {
+            echo "ERROR: CONFIG_KPROBES=y missing from ${{ inputs.config_path }}"
+            exit 1
+          }
+          grep -q "${{ inputs.clang_rev }}" "${{ inputs.config_path }}" || {
+            echo "WARNING: clang_rev (${{ inputs.clang_rev }}) not found in CONFIG_CC_VERSION_TEXT"
+          }
 
-          echo "[2/4] Checking kernel repo & branch (${{ inputs.kernel_branch }})..."
+          echo "[2/5] Checking kernel repo & branch (${{ inputs.kernel_branch }})..."
           git ls-remote --exit-code --heads "$KERNEL_REPO" "${{ inputs.kernel_branch }}"
 
-          echo "[3/4] Checking Clang archive URL (${{ inputs.clang_rev }})..."
+          echo "[3/5] Checking Clang archive URL (${{ inputs.clang_rev }})..."
           curl -fsIL "$CLANG_URL" | head -n 1
 
-          echo "[4/4] Checking KernelSU-Next ref (${{ inputs.ksun_ref }})..."
+          echo "[4/5] Checking KernelSU-Next ref (${{ inputs.ksun_ref }})..."
           git ls-remote --exit-code "$KSUN_REPO" \
             "refs/tags/${{ inputs.ksun_ref }}" \
             "refs/heads/${{ inputs.ksun_ref }}"
+
+          echo "[5/5] Checking KernelSU-Next Kbuild..."
+          curl -fsIL "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksun_ref }}/kernel/Kbuild" | head -n 1
 
           echo "All preflight checks passed."
 
@@ -91,7 +109,7 @@ jobs:
           git clone -b "${{ inputs.ksun_ref }}" "$KSUN_REPO" KernelSU-Next
           echo "KernelSU-Next HEAD: $(git -C KernelSU-Next rev-parse --short=12 HEAD)"
 
-      - name: Prepare kernel headers & config from dubai-stock.config
+      - name: Prepare kernel headers, config & SELinux headers
         env:
           KBUILD_BUILD_USER: github-actions
           KBUILD_BUILD_HOST: dubai-builder
@@ -109,20 +127,18 @@ jobs:
 
           $M -j"$(nproc --all)" KCFLAGS="-w" prepare modules_prepare
 
-          echo "=== Generated kernelrelease ==="
-          cat out/include/config/kernel.release
-
-          # KernelSU-Next includes generated SELinux headers from objtree/security/selinux
-          if [ ! -f out/security/selinux/flask.h ] || [ ! -f out/security/selinux/av_permissions.h ]; then
-            echo "Generating SELinux headers..."
-            mkdir -p out/security/selinux
-            $M HOSTCC=clang scripts/selinux/genheaders/genheaders || true
-            if [ -x out/scripts/selinux/genheaders/genheaders ]; then
-              out/scripts/selinux/genheaders/genheaders \
-                out/security/selinux/flask.h \
-                out/security/selinux/av_permissions.h
-            fi
+          REL="$(cat out/include/config/kernel.release)"
+          echo "=== Generated kernelrelease: ${REL} ==="
+          if [ -n "${{ inputs.expected_kernel_release }}" ] && [ "$REL" != "${{ inputs.expected_kernel_release }}" ]; then
+            echo "ERROR: kernelrelease ($REL) != expected (${{ inputs.expected_kernel_release }})"
+            exit 1
           fi
+
+          # In Linux 6.18, genheaders lives in security/selinux/ and generates flask.h + av_permissions.h
+          echo "Generating SELinux headers (security/selinux/flask.h)..."
+          $M security/selinux/flask.h
+          test -f out/security/selinux/flask.h
+          test -f out/security/selinux/av_permissions.h
 
       - name: Compile kernelsu.ko LKM
         env:
@@ -148,6 +164,13 @@ jobs:
           echo "=== kernelsu.ko info ==="
           ls -lh "$PWD/kernelsu.ko"
           modinfo "$PWD/kernelsu.ko"
+          if [ -n "${{ inputs.expected_kernel_release }}" ]; then
+            VERMAGIC="$(modinfo -F vermagic "$PWD/kernelsu.ko")"
+            echo "$VERMAGIC" | grep -q "${{ inputs.expected_kernel_release }}" || {
+              echo "ERROR: vermagic ($VERMAGIC) does not match ${{ inputs.expected_kernel_release }}"
+              exit 1
+            }
+          fi
           echo "=== .gnu.linkonce.this_module section ==="
           readelf -SW "$PWD/kernelsu.ko" | grep -E 'Name|this_module'
 
